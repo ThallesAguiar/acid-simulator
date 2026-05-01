@@ -1,0 +1,1733 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>Banco em Pânico: Missão ACID</title>
+<style>
+  /* =============================================
+     VARIABLES & RESET
+  ============================================= */
+  :root {
+    --bg: #0a0e1a;
+    --bg2: #0f1528;
+    --bg3: #151c35;
+    --panel: #111827;
+    --border: #1e2d4a;
+    --border2: #243356;
+    --green: #00e5a0;
+    --green-dim: #00e5a022;
+    --yellow: #f5c518;
+    --yellow-dim: #f5c51822;
+    --red: #ff4d6d;
+    --red-dim: #ff4d6d22;
+    --blue: #4f9cff;
+    --blue-dim: #4f9cff22;
+    --purple: #c084fc;
+    --text: #e2e8f0;
+    --text2: #94a3b8;
+    --text3: #64748b;
+    --font-mono: 'Courier New', monospace;
+    --radius: 12px;
+    --radius-sm: 8px;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    overflow-x: hidden;
+  }
+
+  /* =============================================
+     LAYOUT CONTAINER
+  ============================================= */
+  #app {
+    width: 100%;
+    max-width: 480px;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  /* =============================================
+     SCANLINE EFFECT (ambient)
+  ============================================= */
+  #app::before {
+    content: '';
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,0.07) 2px,
+      rgba(0,0,0,0.07) 4px
+    );
+    pointer-events: none;
+    z-index: 1000;
+  }
+
+  /* =============================================
+     HEADER
+  ============================================= */
+  #header {
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 16px 12px;
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(10px);
+  }
+
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .game-title {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--blue);
+  }
+
+  .game-title span { color: var(--green); }
+
+  .score-badge {
+    background: var(--blue-dim);
+    border: 1px solid var(--blue);
+    border-radius: 20px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--blue);
+    font-family: var(--font-mono);
+  }
+
+  .header-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .phase-indicator {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text2);
+    font-family: var(--font-mono);
+  }
+
+  .phase-letter {
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px;
+    font-weight: 900;
+    border: 2px solid var(--border2);
+    color: var(--text3);
+    transition: all 0.3s;
+  }
+
+  .phase-letter.active {
+    border-color: var(--blue);
+    background: var(--blue-dim);
+    color: var(--blue);
+    box-shadow: 0 0 8px var(--blue-dim);
+  }
+
+  .phase-letter.done {
+    border-color: var(--green);
+    background: var(--green-dim);
+    color: var(--green);
+  }
+
+  .system-status {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 20px;
+    border: 1px solid;
+    transition: all 0.4s;
+  }
+
+  .system-status.stable {
+    color: var(--green); border-color: var(--green);
+    background: var(--green-dim);
+  }
+  .system-status.risk {
+    color: var(--yellow); border-color: var(--yellow);
+    background: var(--yellow-dim);
+  }
+  .system-status.corrupt {
+    color: var(--red); border-color: var(--red);
+    background: var(--red-dim);
+    animation: pulse-red 1s infinite;
+  }
+
+  @keyframes pulse-red {
+    0%,100% { box-shadow: 0 0 0 0 var(--red-dim); }
+    50% { box-shadow: 0 0 8px 3px var(--red-dim); }
+  }
+
+  /* =============================================
+     LAYOUT WRAPPER — coluna principal + log lateral
+  ============================================= */
+  #layout {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    position: relative;
+  }
+
+  /* =============================================
+     MAIN CONTENT (coluna principal)
+  ============================================= */
+  #main {
+    flex: 1;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    min-width: 0;
+  }
+
+  /* =============================================
+     SYSTEM PANEL
+  ============================================= */
+  .system-panel {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+  }
+
+  .panel-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text3);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .panel-label::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+
+  .db-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .stat-item {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 6px;
+    text-align: center;
+    transition: all 0.3s;
+  }
+
+  .stat-item.changed {
+    border-color: var(--yellow);
+    background: var(--yellow-dim);
+  }
+
+  .stat-value {
+    font-size: 20px;
+    font-weight: 900;
+    font-family: var(--font-mono);
+    color: var(--blue);
+    line-height: 1;
+  }
+
+  .stat-label {
+    font-size: 9px;
+    text-transform: uppercase;
+    color: var(--text3);
+    letter-spacing: 0.08em;
+    margin-top: 3px;
+  }
+
+  .tx-status {
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .tx-label {
+    font-size: 10px;
+    color: var(--text3);
+    font-family: var(--font-mono);
+  }
+
+  .tx-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 10px;
+    border: 1px solid;
+    transition: all 0.3s;
+  }
+
+  .tx-badge.idle { color: var(--text3); border-color: var(--border2); background: transparent; }
+  .tx-badge.open { color: var(--yellow); border-color: var(--yellow); background: var(--yellow-dim); }
+  .tx-badge.committed { color: var(--green); border-color: var(--green); background: var(--green-dim); }
+  .tx-badge.rolled { color: var(--red); border-color: var(--red); background: var(--red-dim); }
+
+  /* =============================================
+     LOG LATERAL (painel direito fixo)
+  ============================================= */
+  #log-panel {
+    width: 200px;
+    flex-shrink: 0;
+    background: #060a14;
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: calc(100vh - 72px); /* abaixo do header */
+    overflow: hidden;
+  }
+
+  .log-panel-header {
+    padding: 8px 10px 6px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .log-panel-title {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text3);
+  }
+
+  .log-blink {
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--green);
+    animation: blink 1.2s infinite;
+  }
+
+  @keyframes blink {
+    0%,100% { opacity: 1; }
+    50% { opacity: 0.2; }
+  }
+
+  #terminal {
+    flex: 1;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border2) transparent;
+  }
+
+  /* Mobile: log panel vira bottom sheet recolhível */
+  @media (max-width: 600px) {
+    #layout { flex-direction: column; }
+
+    #log-panel {
+      width: 100%;
+      height: auto;
+      border-left: none;
+      border-top: 1px solid var(--border);
+      position: relative;
+    }
+
+    #terminal {
+      max-height: 80px;
+    }
+  }
+
+  /* Desktop wide: mostra painel lateral com mais espaço */
+  @media (min-width: 900px) {
+    #app { max-width: 900px; }
+    #log-panel { width: 260px; }
+  }
+
+  .log-line {
+    line-height: 1.6;
+    animation: fadeIn 0.2s ease;
+    word-break: break-all;
+  }
+
+  .log-line.info { color: var(--text3); }
+  .log-line.ok { color: var(--green); }
+  .log-line.warn { color: var(--yellow); }
+  .log-line.err { color: var(--red); }
+  .log-line.sys { color: var(--blue); }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(2px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* =============================================
+     EVENT CARD
+  ============================================= */
+  .event-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    animation: slideUp 0.35s ease;
+  }
+
+  @keyframes slideUp {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .event-header {
+    padding: 12px 14px 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .event-icon {
+    font-size: 28px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .event-meta {
+    flex: 1;
+  }
+
+  .event-tag {
+    display: inline-block;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 4px;
+    margin-bottom: 5px;
+  }
+
+  .event-tag.A { background: var(--blue-dim); color: var(--blue); border: 1px solid var(--blue); }
+  .event-tag.C { background: var(--green-dim); color: var(--green); border: 1px solid var(--green); }
+  .event-tag.I { background: var(--yellow-dim); color: var(--yellow); border: 1px solid var(--yellow); }
+  .event-tag.D { background: rgba(192,132,252,0.15); color: var(--purple); border: 1px solid var(--purple); }
+
+  .event-title {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.3;
+    color: var(--text);
+  }
+
+  .event-body {
+    padding: 10px 14px 14px;
+  }
+
+  .event-desc {
+    font-size: 13px;
+    color: var(--text2);
+    line-height: 1.6;
+    margin-bottom: 10px;
+  }
+
+  .event-question {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    background: var(--bg3);
+    border-left: 3px solid var(--blue);
+    padding: 8px 10px;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    margin-bottom: 12px;
+  }
+
+  /* =============================================
+     ACTION BUTTONS
+  ============================================= */
+  .actions-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .action-btn {
+    background: var(--bg3);
+    border: 1px solid var(--border2);
+    border-radius: var(--radius-sm);
+    padding: 10px 8px;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+
+  .action-btn:active {
+    transform: scale(0.97);
+  }
+
+  .action-btn:hover {
+    border-color: var(--blue);
+    background: var(--blue-dim);
+  }
+
+  .action-btn.danger:hover {
+    border-color: var(--red);
+    background: var(--red-dim);
+  }
+
+  .action-btn.disabled {
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  .btn-icon { font-size: 16px; }
+
+  /* =============================================
+     FEEDBACK MODAL — centralizado com overlay
+  ============================================= */
+  #feedback-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 20, 0.75);
+    backdrop-filter: blur(4px);
+    z-index: 400;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.25s ease;
+  }
+
+  #feedback-overlay.show {
+    opacity: 1;
+    pointer-events: all;
+  }
+
+  #feedback {
+    width: 100%;
+    max-width: 420px;
+    background: var(--bg2);
+    border-radius: var(--radius);
+    padding: 0;
+    border: 1px solid var(--border2);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.7), 0 0 0 1px rgba(255,255,255,0.04);
+    transform: scale(0.88) translateY(16px);
+    transition: transform 0.35s cubic-bezier(0.34, 1.46, 0.64, 1);
+    overflow: hidden;
+  }
+
+  #feedback-overlay.show #feedback {
+    transform: scale(1) translateY(0);
+  }
+
+  .feedback-accent {
+    height: 4px;
+    width: 100%;
+    transition: background 0.3s;
+  }
+
+  #feedback-overlay.ok  .feedback-accent { background: var(--green); }
+  #feedback-overlay.warn .feedback-accent { background: var(--yellow); }
+  #feedback-overlay.err  .feedback-accent { background: var(--red); }
+
+  .feedback-inner {
+    padding: 20px 20px 18px;
+  }
+
+  .feedback-icon-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+
+  .feedback-big-icon {
+    font-size: 32px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .feedback-title {
+    font-size: 15px;
+    font-weight: 800;
+    line-height: 1.25;
+  }
+
+  .feedback-title.ok   { color: var(--green); }
+  .feedback-title.warn { color: var(--yellow); }
+  .feedback-title.err  { color: var(--red); }
+
+  .feedback-body {
+    font-size: 13px;
+    color: var(--text2);
+    line-height: 1.6;
+    margin-bottom: 12px;
+  }
+
+  .feedback-concept {
+    font-size: 10.5px;
+    color: var(--text3);
+    font-family: var(--font-mono);
+    background: rgba(0,0,0,0.3);
+    border-left: 3px solid var(--border2);
+    padding: 8px 10px;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    line-height: 1.5;
+  }
+
+  #feedback-overlay.ok   .feedback-concept { border-color: var(--green); }
+  #feedback-overlay.warn .feedback-concept { border-color: var(--yellow); }
+  #feedback-overlay.err  .feedback-concept { border-color: var(--red); }
+
+  .feedback-ok-btn {
+    display: block;
+    width: 100%;
+    margin-top: 16px;
+    padding: 11px;
+    border: none;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: all 0.18s;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  #feedback-overlay.ok   .feedback-ok-btn { background: var(--green); color: #051a10; }
+  #feedback-overlay.warn .feedback-ok-btn { background: var(--yellow); color: #1a1200; }
+  #feedback-overlay.err  .feedback-ok-btn { background: var(--red); color: #fff; }
+
+  .feedback-ok-btn:active { transform: scale(0.97); opacity: 0.85; }
+
+  /* =============================================
+     PHASE TRANSITION
+  ============================================= */
+  #phase-screen {
+    position: fixed;
+    inset: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 300;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.4s;
+    padding: 24px;
+  }
+
+  #phase-screen.show {
+    opacity: 1;
+    pointer-events: all;
+  }
+
+  .phase-big-letter {
+    font-size: 120px;
+    font-weight: 900;
+    line-height: 1;
+    margin-bottom: 12px;
+    opacity: 0.15;
+  }
+
+  .phase-big-title {
+    font-size: 24px;
+    font-weight: 800;
+    margin-bottom: 10px;
+    text-align: center;
+  }
+
+  .phase-big-desc {
+    font-size: 14px;
+    color: var(--text2);
+    text-align: center;
+    line-height: 1.7;
+    max-width: 340px;
+    margin-bottom: 28px;
+  }
+
+  .start-phase-btn {
+    background: var(--blue);
+    color: #fff;
+    border: none;
+    border-radius: var(--radius);
+    padding: 14px 32px;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    letter-spacing: 0.03em;
+    transition: all 0.2s;
+  }
+
+  .start-phase-btn:active { transform: scale(0.97); }
+
+  /* =============================================
+     END SCREEN
+  ============================================= */
+  #end-screen {
+    position: fixed;
+    inset: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 300;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.4s;
+    padding: 24px;
+    text-align: center;
+  }
+
+  #end-screen.show {
+    opacity: 1;
+    pointer-events: all;
+  }
+
+  .trophy { font-size: 72px; margin-bottom: 16px; }
+
+  .end-title {
+    font-size: 22px;
+    font-weight: 800;
+    margin-bottom: 6px;
+  }
+
+  .end-rank {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--yellow);
+    margin-bottom: 20px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .end-score {
+    font-size: 48px;
+    font-weight: 900;
+    font-family: var(--font-mono);
+    color: var(--green);
+    margin-bottom: 6px;
+  }
+
+  .end-score-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--text3);
+    margin-bottom: 28px;
+  }
+
+  .end-summary {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    width: 100%;
+    max-width: 320px;
+    margin-bottom: 24px;
+    text-align: left;
+  }
+
+  .end-summary-title {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text3);
+    margin-bottom: 10px;
+  }
+
+  .summary-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 0;
+    font-size: 13px;
+  }
+
+  .summary-row-label { color: var(--text2); }
+  .summary-row-val { font-weight: 700; font-family: var(--font-mono); }
+  .summary-row-val.ok { color: var(--green); }
+  .summary-row-val.err { color: var(--red); }
+
+  .restart-btn {
+    background: transparent;
+    color: var(--blue);
+    border: 2px solid var(--blue);
+    border-radius: var(--radius);
+    padding: 13px 32px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s;
+    letter-spacing: 0.04em;
+  }
+
+  .restart-btn:hover { background: var(--blue-dim); }
+  .restart-btn:active { transform: scale(0.97); }
+
+  .mute-btn {
+    background: transparent;
+    border: 1px solid var(--border2);
+    border-radius: 8px;
+    color: var(--text3);
+    font-size: 14px;
+    width: 28px; height: 28px;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: all 0.2s;
+    flex-shrink: 0;
+  }
+  .mute-btn:hover { border-color: var(--blue); color: var(--blue); }
+  .audio-hint {
+    font-size: 10px;
+    color: var(--text3);
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<!-- =============================================
+     MAIN GAME LAYOUT
+============================================= -->
+<div id="app">
+
+  <!-- HEADER -->
+  <div id="header">
+    <div class="header-top">
+      <div class="game-title">Banco em Pânico: <span>Missão ACID</span></div>
+      <div style="display:flex;align-items:center;gap:7px">
+        <div class="audio-hint">Som ambiente baixo. Se preferir, mute.</div>
+        <button class="mute-btn" id="mute-btn" onclick="AudioEngine.toggleMute()" title="Silenciar">🔊</button>
+        <div class="score-badge" id="score-display">0 pts</div>
+      </div>
+    </div>
+    <div class="header-bottom">
+      <!-- Phase letters -->
+      <div class="phase-indicator">
+        <div class="phase-letter" id="pl-A" title="Atomicidade">A</div>
+        <div class="phase-letter" id="pl-C" title="Consistência">C</div>
+        <div class="phase-letter" id="pl-I" title="Isolamento">I</div>
+        <div class="phase-letter" id="pl-D" title="Durabilidade">D</div>
+        <span style="margin-left:4px; font-size:10px; color:var(--text3)">ACID</span>
+      </div>
+      <!-- System status -->
+      <div class="system-status stable" id="sys-status">
+        <span id="sys-dot">●</span>
+        <span id="sys-text">Estável</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- LAYOUT: main + log lateral -->
+  <div id="layout">
+
+    <!-- MAIN AREA -->
+    <div id="main">
+
+      <!-- DB STATS PANEL -->
+      <div class="system-panel">
+        <div class="panel-label">Estado do Banco de Dados</div>
+        <div class="db-stats">
+          <div class="stat-item" id="stat-estoque">
+            <div class="stat-value" id="val-estoque">5</div>
+            <div class="stat-label">Estoque</div>
+          </div>
+          <div class="stat-item" id="stat-pedidos">
+            <div class="stat-value" id="val-pedidos">0</div>
+            <div class="stat-label">Pedidos</div>
+          </div>
+          <div class="stat-item" id="stat-pagamentos">
+            <div class="stat-value" id="val-pagamentos">0</div>
+            <div class="stat-label">Pagamentos</div>
+          </div>
+        </div>
+        <div class="tx-status">
+          <span class="tx-label">▸ TRANSAÇÃO ATIVA:</span>
+          <span class="tx-badge idle" id="tx-badge">NENHUMA</span>
+        </div>
+      </div>
+
+      <!-- EVENT CARD -->
+      <div id="event-area"></div>
+
+      <!-- ACTION BUTTONS -->
+      <div id="actions-area"></div>
+
+      <!-- padding final -->
+      <div style="height: 16px"></div>
+
+    </div><!-- /#main -->
+
+    <!-- LOG LATERAL DIREITO -->
+    <div id="log-panel">
+      <div class="log-panel-header">
+        <span class="log-panel-title">⬛ Log do Sistema</span>
+        <span class="log-blink"></span>
+      </div>
+      <div id="terminal">
+        <div class="log-line sys">> Sistema inicializado.</div>
+        <div class="log-line info">> Missão ACID ativa.</div>
+        <div class="log-line info">> Aguardando operações...</div>
+      </div>
+    </div>
+
+  </div><!-- /#layout -->
+</div><!-- /#app -->
+
+<!-- FEEDBACK MODAL OVERLAY (centralizado) -->
+<div id="feedback-overlay">
+  <div id="feedback">
+    <div class="feedback-accent"></div>
+    <div class="feedback-inner">
+      <div class="feedback-icon-row">
+        <div class="feedback-big-icon" id="fb-icon">✅</div>
+        <div class="feedback-title ok" id="fb-title">Correto!</div>
+      </div>
+      <div class="feedback-body" id="fb-body">Mensagem aqui.</div>
+      <div class="feedback-concept" id="fb-concept">Conceito ACID: ...</div>
+      <button class="feedback-ok-btn" id="fb-ok-btn" onclick="Game.confirmFeedback()">Entendi, avançar →</button>
+    </div>
+  </div>
+</div>
+
+<!-- PHASE TRANSITION SCREEN -->
+<div id="phase-screen">
+  <div class="phase-big-letter" id="ps-letter">A</div>
+  <div class="phase-big-title" id="ps-title">Atomicidade</div>
+  <div class="phase-big-desc" id="ps-desc">Descrição da fase.</div>
+  <button class="start-phase-btn" onclick="Game.startCurrentScenario()">Iniciar Fase →</button>
+</div>
+
+<!-- END SCREEN -->
+<div id="end-screen">
+  <div class="trophy" id="end-trophy">🏆</div>
+  <div class="end-title">Missão Concluída!</div>
+  <div class="end-rank" id="end-rank">Dev Backend</div>
+  <div class="end-score" id="end-score">0</div>
+  <div class="end-score-label">pontos finais</div>
+  <div class="end-summary" id="end-summary"></div>
+  <button class="restart-btn" onclick="Game.restart()">↺ Reiniciar Jogo</button>
+</div>
+
+<script>
+/* ==============================================
+   GAME DATA — Fases e Cenários ACID
+   Cada fase foca em uma propriedade do ACID
+============================================== */
+const PHASES = [
+  // ─── FASE A: ATOMICIDADE ───
+  {
+    id: 'A',
+    title: 'Atomicidade',
+    color: 'var(--blue)',
+    desc: 'Tudo ou nada: uma transação deve ser executada completamente ou não executada de forma alguma. Nenhum estado intermediário deve persistir.',
+    scenarios: [
+      {
+        id: 'a1',
+        icon: '💳',
+        title: 'Pagamento Falhou no Meio',
+        desc: 'O sistema atualizou o estoque (–1 item) e criou um pedido, mas ao processar o pagamento, o serviço externo retornou TIMEOUT. O banco está em estado inconsistente.',
+        question: 'O que você deve fazer para garantir Atomicidade?',
+        acidTag: 'A',
+        actions: [
+          { id: 'commit', label: 'Commit assim mesmo', icon: '💾', risk: true },
+          { id: 'rollback', label: 'Rollback completo', icon: '↩️', correct: true },
+          { id: 'ignore', label: 'Ignorar o erro', icon: '🙈', wrong: true },
+          { id: 'partial', label: 'Salvar só o pedido', icon: '📝', wrong: true },
+        ],
+        evaluate(actionId, state) {
+          if (actionId === 'rollback') {
+            state.estoque = state._before.estoque;
+            state.pedidos = state._before.pedidos;
+            state.transacao = { ativa: false, operacoes: [] };
+            return {
+              type: 'ok',
+              title: '✔️ Atomicidade Preservada!',
+              msg: 'Perfeito! O Rollback desfez todas as operações da transação, voltando ao estado anterior. Nenhum dado inválido foi persistido.',
+              concept: 'ATOMICIDADE: A transação é uma unidade indivisível. Se qualquer parte falhar, o estado retorna ao início.',
+              points: 100,
+              log: [
+                { t: 'warn', m: '> ERRO: timeout no pagamento' },
+                { t: 'sys', m: '> BEGIN ROLLBACK' },
+                { t: 'ok', m: '> UNDO: INSERT pedido' },
+                { t: 'ok', m: '> UNDO: UPDATE estoque +1' },
+                { t: 'ok', m: '> ROLLBACK COMPLETE ✓' },
+              ]
+            };
+          }
+          if (actionId === 'commit') {
+            state.estoque -= 1;
+            state.pedidos += 1;
+            state.systemStatus = 'corrupt';
+            return {
+              type: 'err',
+              title: '❌ Inconsistência Gerada!',
+              msg: 'Você fez commit com o pagamento falhado. Agora existe um pedido sem pagamento e o estoque foi decrementado indevidamente. Dados corrompidos!',
+              concept: 'ATOMICIDADE: Nunca faça commit de uma transação incompleta. Isso viola a atomicidade.',
+              points: -50,
+              log: [
+                { t: 'err', m: '> ERRO: pagamento falhou' },
+                { t: 'err', m: '> COMMIT forçado — estado inválido' },
+                { t: 'err', m: '> ⚠ INCONSISTÊNCIA DETECTADA' },
+              ]
+            };
+          }
+          if (actionId === 'ignore') {
+            state.systemStatus = 'risk';
+            return {
+              type: 'err',
+              title: '❌ Erro Ignorado!',
+              msg: 'Ignorar erros deixa o sistema em estado indefinido. O estoque e pedidos ficaram desatualizados sem resolução.',
+              concept: 'ATOMICIDADE: Erros nunca devem ser ignorados. Toda falha exige rollback ou retry da transação completa.',
+              points: -30,
+              log: [
+                { t: 'err', m: '> ERRO: silenciado pelo dev' },
+                { t: 'warn', m: '> ⚠ Sistema em estado indefinido' },
+              ]
+            };
+          }
+          // partial
+          state.pedidos += 1;
+          state.systemStatus = 'corrupt';
+          return {
+            type: 'err',
+            title: '❌ Commit Parcial — Violação!',
+            msg: 'Salvar apenas parte da transação quebra a atomicidade. O pedido existe mas sem pagamento e o estoque está errado.',
+            concept: 'ATOMICIDADE: Partial commit é proibido. A transação é indivisível — tudo ou nada.',
+            points: -60,
+            log: [
+              { t: 'err', m: '> COMMIT PARCIAL — antipadrão' },
+              { t: 'err', m: '> pedidos inconsistente com pagamentos' },
+            ]
+          };
+        }
+      }
+    ]
+  },
+
+  // ─── FASE C: CONSISTÊNCIA ───
+  {
+    id: 'C',
+    title: 'Consistência',
+    color: 'var(--green)',
+    desc: 'O banco deve sempre passar de um estado válido para outro estado válido. As regras de negócio e constraints devem ser respeitadas a todo momento.',
+    scenarios: [
+      {
+        id: 'c1',
+        icon: '📦',
+        title: 'Estoque Negativo',
+        desc: 'Dois clientes tentam comprar o último item em estoque ao mesmo tempo. O sistema processou ambos os pedidos sem verificar se havia saldo suficiente. Agora estoque = –1.',
+        question: 'O que você faz para restaurar a consistência?',
+        acidTag: 'C',
+        actions: [
+          { id: 'validate', label: 'Validar e rollback', icon: '✅', correct: true },
+          { id: 'ignore', label: 'Aceitar estoque –1', icon: '🙈', wrong: true },
+          { id: 'manual', label: 'Zerar estoque manualmente', icon: '⚙️', risky: true },
+          { id: 'commit', label: 'Confirmar ambos pedidos', icon: '💾', wrong: true },
+        ],
+        evaluate(actionId, state) {
+          if (actionId === 'validate') {
+            state.estoque = state._before.estoque;
+            state.pedidos = state._before.pedidos;
+            state.transacao = { ativa: false, operacoes: [] };
+            state.systemStatus = 'stable';
+            return {
+              type: 'ok',
+              title: '✔️ Consistência Restaurada!',
+              msg: 'A validação detectou a violação da constraint (estoque >= 0) e desfez as operações. Um dos pedidos será recusado corretamente.',
+              concept: 'CONSISTÊNCIA: O banco deve respeitar todas as regras de integridade (constraints). Dados inválidos jamais devem persistir.',
+              points: 100,
+              log: [
+                { t: 'warn', m: '> DETECT: estoque < 0 (violação de constraint)' },
+                { t: 'sys', m: '> BEGIN ROLLBACK (pedido 2)' },
+                { t: 'ok', m: '> UNDO: UPDATE estoque -1' },
+                { t: 'ok', m: '> UNDO: INSERT pedido #2' },
+                { t: 'ok', m: '> CONSISTENCY RESTORED ✓' },
+              ]
+            };
+          }
+          if (actionId === 'ignore') {
+            state.estoque = -1;
+            state.systemStatus = 'corrupt';
+            return {
+              type: 'err',
+              title: '❌ Constraint Violada!',
+              msg: 'Aceitar estoque negativo é uma inconsistência grave. O banco agora tem dados inválidos que vão causar problemas em toda a aplicação.',
+              concept: 'CONSISTÊNCIA: Constraints existem para garantir que dados sejam sempre válidos. Violá-las destrói a confiabilidade do sistema.',
+              points: -60,
+              log: [
+                { t: 'err', m: '> CONSTRAINT VIOLATION: estoque = -1' },
+                { t: 'err', m: '> ⚠ Dados inválidos persistidos' },
+              ]
+            };
+          }
+          if (actionId === 'manual') {
+            state.estoque = 0;
+            state.systemStatus = 'risk';
+            return {
+              type: 'warn',
+              title: '⚠️ Solução Arriscada!',
+              msg: 'Zerar o estoque manualmente corrige o sintoma mas não o problema. Os dois pedidos ainda existem sem item correspondente. Dados inconsistentes permanecem.',
+              concept: 'CONSISTÊNCIA: Correções manuais sem transação são perigosas. Use constraints e rollback automático para garantir consistência.',
+              points: -20,
+              log: [
+                { t: 'warn', m: '> MANUAL FIX: estoque = 0' },
+                { t: 'warn', m: '> ⚠ Pedidos órfãos ainda existem' },
+              ]
+            };
+          }
+          state.pedidos += 2;
+          state.estoque = -1;
+          state.systemStatus = 'corrupt';
+          return {
+            type: 'err',
+            title: '❌ Dois Pedidos Inválidos!',
+            msg: 'Confirmar ambos viola a regra de negócio. Você tem dois pedidos para um item inexistente. Sistema corrompido!',
+            concept: 'CONSISTÊNCIA: Regras de negócio são constraints. Violá-las torna os dados sem sentido.',
+            points: -70,
+            log: [
+              { t: 'err', m: '> COMMIT: pedido #1 OK' },
+              { t: 'err', m: '> COMMIT: pedido #2 — estoque = -1 ⚠' },
+              { t: 'err', m: '> CRITICAL: dados inconsistentes' },
+            ]
+          };
+        }
+      }
+    ]
+  },
+
+  // ─── FASE I: ISOLAMENTO ───
+  {
+    id: 'I',
+    title: 'Isolamento',
+    color: 'var(--yellow)',
+    desc: 'Transações concorrentes não devem interferir entre si. Cada transação deve enxergar um estado consistente do banco, mesmo que outras estejam rodando ao mesmo tempo.',
+    scenarios: [
+      {
+        id: 'i1',
+        icon: '⚡',
+        title: 'Race Condition Detectada',
+        desc: 'Usuário A e Usuário B estão comprando o último notebook. Ambos leram estoque = 1. Usuário A ainda não fez commit. Se Usuário B prosseguir agora, haverá race condition.',
+        question: 'Como evitar conflito entre as transações simultâneas?',
+        acidTag: 'I',
+        actions: [
+          { id: 'lock', label: 'Aplicar Lock no item', icon: '🔒', correct: true },
+          { id: 'proceed', label: 'Deixar ambos prosseguir', icon: '🚀', wrong: true },
+          { id: 'queue', label: 'Fila serializada (WAIT)', icon: '⏳', correct: true },
+          { id: 'ignore', label: 'Ignorar conflito', icon: '🙈', wrong: true },
+        ],
+        evaluate(actionId, state) {
+          if (actionId === 'lock') {
+            state.systemStatus = 'stable';
+            state.transacao = { ativa: true, operacoes: ['LOCK estoque[notebook]'] };
+            return {
+              type: 'ok',
+              title: '✔️ Isolamento Garantido!',
+              msg: 'Lock exclusivo aplicado no item. O Usuário B deve aguardar o commit ou rollback do Usuário A antes de continuar. Sem race condition!',
+              concept: 'ISOLAMENTO: Locks (pessimistas) garantem que apenas uma transação acesse o recurso por vez. Evita leitura/escrita de dados "sujos".',
+              points: 100,
+              log: [
+                { t: 'sys', m: '> LOCK EXCLUSIVO: notebook #007' },
+                { t: 'ok', m: '> TX Usuário A: processando...' },
+                { t: 'warn', m: '> TX Usuário B: WAITING (lock)' },
+                { t: 'ok', m: '> ISOLAMENTO GARANTIDO ✓' },
+              ]
+            };
+          }
+          if (actionId === 'queue') {
+            state.systemStatus = 'stable';
+            return {
+              type: 'ok',
+              title: '✔️ Serialização Aplicada!',
+              msg: 'Serializar as transações garante que elas não se interfiram. Usuário B só começa após o Usuário A terminar. Resultado previsível!',
+              concept: 'ISOLAMENTO: Serialização é o nível máximo de isolamento. Garante que transações se comportem como se fossem sequenciais.',
+              points: 90,
+              log: [
+                { t: 'sys', m: '> SERIALIZE: fila de transações' },
+                { t: 'ok', m: '> TX Usuário A: executa' },
+                { t: 'ok', m: '> TX Usuário B: aguarda na fila' },
+                { t: 'ok', m: '> SERIALIZAÇÃO OK ✓' },
+              ]
+            };
+          }
+          if (actionId === 'proceed') {
+            state.estoque -= 2;
+            state.systemStatus = 'corrupt';
+            return {
+              type: 'err',
+              title: '⚠️ Race Condition!',
+              msg: 'Ambas as transações leram estoque = 1 e decrementaram. Resultado: estoque = -1 e dois pedidos confirmados para um item inexistente.',
+              concept: 'ISOLAMENTO: Sem controle de concorrência, transações interferem entre si causando dirty reads e lost updates.',
+              points: -60,
+              log: [
+                { t: 'err', m: '> TX A e B: ambas leram estoque=1' },
+                { t: 'err', m: '> TX A: UPDATE estoque -1 = 0' },
+                { t: 'err', m: '> TX B: UPDATE estoque -1 = -1 ⚠' },
+                { t: 'err', m: '> RACE CONDITION DETECTADA!' },
+              ]
+            };
+          }
+          state.systemStatus = 'risk';
+          return {
+            type: 'err',
+            title: '❌ Conflito Ignorado!',
+            msg: 'Ignorar conflitos de concorrência é a receita para dados corrompidos em produção. Em sistemas com muitos usuários, isso é desastroso.',
+            concept: 'ISOLAMENTO: Conflitos concorrentes nunca devem ser ignorados. Use locks, versioning (MVCC) ou serialização.',
+            points: -40,
+            log: [
+              { t: 'err', m: '> CONFLITO: silenciado' },
+              { t: 'warn', m: '> ⚠ Sistema em risco de race condition' },
+            ]
+          };
+        }
+      }
+    ]
+  },
+
+  // ─── FASE D: DURABILIDADE ───
+  {
+    id: 'D',
+    title: 'Durabilidade',
+    color: 'var(--purple)',
+    desc: 'Uma vez que o commit é confirmado, os dados devem persistir permanentemente — mesmo em caso de falha do sistema, queda de energia ou crash do servidor.',
+    scenarios: [
+      {
+        id: 'd1',
+        icon: '💥',
+        title: 'Crash Após Commit',
+        desc: 'Um pedido foi confirmado com COMMIT e o cliente recebeu o e-mail de confirmação. Segundos depois, o servidor travou. Ao reiniciar, o admin percebe que o pedido sumiu do banco.',
+        question: 'O que deveria ter garantido a durabilidade deste dado?',
+        acidTag: 'D',
+        actions: [
+          { id: 'wal', label: 'Write-Ahead Log (WAL)', icon: '📋', correct: true },
+          { id: 'cache', label: 'Só salvar em memória', icon: '💾', wrong: true },
+          { id: 'retry', label: 'Refazer o pedido manual', icon: '🔁', risky: true },
+          { id: 'backup', label: 'Restaurar backup diário', icon: '💿', risky: true },
+        ],
+        evaluate(actionId, state) {
+          if (actionId === 'wal') {
+            state.systemStatus = 'stable';
+            state.pedidos = state._before.pedidos + 1;
+            state.pagamentos = state._before.pagamentos + 1;
+            return {
+              type: 'ok',
+              title: '✔️ Durabilidade Garantida!',
+              msg: 'O Write-Ahead Log (WAL) registra cada operação em disco ANTES do commit ser confirmado. Após o restart, o banco replaya o log e o pedido é recuperado automaticamente.',
+              concept: 'DURABILIDADE: WAL (Write-Ahead Logging) é o mecanismo clássico de durabilidade. O dado comprometido deve sempre sobreviver a falhas.',
+              points: 120,
+              log: [
+                { t: 'sys', m: '> RESTART: banco reiniciando...' },
+                { t: 'sys', m: '> WAL RECOVERY: lendo log em disco' },
+                { t: 'ok', m: '> REDO: INSERT pedido #1234 ✓' },
+                { t: 'ok', m: '> REDO: UPDATE pagamentos +1 ✓' },
+                { t: 'ok', m: '> RECOVERY COMPLETE — dados restaurados ✓' },
+              ]
+            };
+          }
+          if (actionId === 'cache') {
+            state.systemStatus = 'corrupt';
+            return {
+              type: 'err',
+              title: '❌ Dado Perdido Para Sempre!',
+              msg: 'Armazenar só em memória viola completamente a durabilidade. Qualquer restart perde os dados. NUNCA comite sem persistir em disco!',
+              concept: 'DURABILIDADE: Dados comprometidos DEVEM ir para armazenamento persistente (disco). Memória é volátil e não garante durabilidade.',
+              points: -80,
+              log: [
+                { t: 'err', m: '> CRASH: servidor reiniciado' },
+                { t: 'err', m: '> MEMÓRIA: zerada — dados PERDIDOS' },
+                { t: 'err', m: '> ⚠ DURABILIDADE VIOLADA' },
+              ]
+            };
+          }
+          if (actionId === 'retry') {
+            state.systemStatus = 'risk';
+            state.pedidos += 1;
+            return {
+              type: 'warn',
+              title: '⚠️ Gambiarra Perigosa!',
+              msg: 'Refazer manualmente resolve o caso pontual, mas não escala e é suscetível a erros humanos. Além disso, pode gerar pedidos duplicados.',
+              concept: 'DURABILIDADE: Processos manuais não substituem mecanismos automáticos como WAL e checkpoints. Sistemas robustos não dependem de intervenção humana.',
+              points: -20,
+              log: [
+                { t: 'warn', m: '> ADMIN: inserindo pedido manual' },
+                { t: 'warn', m: '> ⚠ Risco de duplicidade' },
+                { t: 'warn', m: '> Solução não escalável' },
+              ]
+            };
+          }
+          // backup
+          state.systemStatus = 'risk';
+          return {
+            type: 'warn',
+            title: '⚠️ Dados do Dia Perdidos!',
+            msg: 'Restaurar o backup diário perde todas as transações desde a última cópia. Dados válidos comprometidos sumiram.',
+            concept: 'DURABILIDADE: Backups são importantes, mas WAL e replication garantem durabilidade granular. Backup diário não substitui durabilidade em tempo real.',
+            points: -30,
+            log: [
+              { t: 'warn', m: '> RESTORE: backup de ontem' },
+              { t: 'warn', m: '> ⚠ Transações de hoje: PERDIDAS' },
+              { t: 'warn', m: '> Backup ≠ Durabilidade ACID' },
+            ]
+          };
+        }
+      }
+    ]
+  }
+];
+
+/* ==============================================
+   GAME STATE
+============================================== */
+let state = {
+  estoque: 5,
+  pedidos: 0,
+  pagamentos: 0,
+  transacao: { ativa: false, operacoes: [] },
+  systemStatus: 'stable', // stable | risk | corrupt
+  pontuacao: 0,
+  acertos: 0,
+  erros: 0,
+  phaseIndex: 0,
+  scenarioIndex: 0,
+  _before: {}  // snapshot before scenario
+};
+
+/* ==============================================
+   GAME ENGINE
+============================================== */
+const Game = (() => {
+
+  /* ---------- DOM refs ---------- */
+  const $ = id => document.getElementById(id);
+
+  /* ---------- State snapshot ---------- */
+  function snapshot() {
+    state._before = {
+      estoque: state.estoque,
+      pedidos: state.pedidos,
+      pagamentos: state.pagamentos,
+    };
+  }
+
+  /* ---------- Logging ---------- */
+  const terminal = $('terminal');
+
+  function log(type, msg) {
+    const el = document.createElement('div');
+    el.className = `log-line ${type}`;
+    el.textContent = msg;
+    terminal.appendChild(el);
+    terminal.scrollTop = terminal.scrollHeight;
+  }
+
+  function logBatch(lines) {
+    let delay = 0;
+    lines.forEach(line => {
+      setTimeout(() => log(line.t, line.m), delay);
+      delay += 180;
+    });
+  }
+
+  /* ---------- UI Updates ---------- */
+  function updateStats() {
+    $('val-estoque').textContent = state.estoque;
+    $('val-pedidos').textContent = state.pedidos;
+    $('val-pagamentos').textContent = state.pagamentos;
+    $('score-display').textContent = state.pontuacao + ' pts';
+
+    // Update transaction badge
+    const txBadge = $('tx-badge');
+    if (!state.transacao.ativa) {
+      txBadge.className = 'tx-badge idle';
+      txBadge.textContent = 'NENHUMA';
+    } else {
+      txBadge.className = 'tx-badge open';
+      txBadge.textContent = 'ABERTA';
+    }
+
+    // Update system status
+    const ss = $('sys-status');
+    const st = state.systemStatus;
+    ss.className = `system-status ${st === 'stable' ? 'stable' : st === 'risk' ? 'risk' : 'corrupt'}`;
+    $('sys-dot').textContent = '●';
+    $('sys-text').textContent = st === 'stable' ? 'Estável' : st === 'risk' ? 'Em Risco' : 'Corrompido';
+  }
+
+  function flashStat(statId) {
+    const el = $('stat-' + statId);
+    if (!el) return;
+    el.classList.add('changed');
+    setTimeout(() => el.classList.remove('changed'), 1000);
+  }
+
+  /* ---------- Phase letters ---------- */
+  function updatePhaseLetters() {
+    ['A','C','I','D'].forEach((l, i) => {
+      const el = $('pl-' + l);
+      el.className = 'phase-letter';
+      if (i < state.phaseIndex) el.classList.add('done');
+      else if (i === state.phaseIndex) el.classList.add('active');
+    });
+  }
+
+  /* ---------- Render event card ---------- */
+  function renderScenario(scenario) {
+    snapshot();
+
+    // Prepare state for scenario (set up starting conditions if needed)
+    if (scenario.id === 'a1') {
+      state.estoque = 4; state.pedidos = 1; state.pagamentos = 0;
+      state.transacao = { ativa: true, operacoes: ['UPDATE estoque', 'INSERT pedido'] };
+      state._before = { estoque: 5, pedidos: 0, pagamentos: 0 };
+      log('sys', '> [Nova transação iniciada]');
+      log('info', '> UPDATE estoque SET qtd = qtd - 1');
+      log('info', '> INSERT INTO pedidos VALUES (...)');
+      log('err', '> ERROR: payment timeout — aguardando ação...');
+    } else if (scenario.id === 'c1') {
+      state.estoque = -1; state.pedidos = 2; state.pagamentos = 2;
+      state.transacao = { ativa: true, operacoes: [] };
+      state._before = { estoque: 1, pedidos: 0, pagamentos: 0 };
+      state.systemStatus = 'corrupt';
+      log('warn', '> TX1: UPDATE estoque -1');
+      log('warn', '> TX2: UPDATE estoque -1');
+      log('err', '> VIOLATION: estoque = -1 — aguardando ação...');
+    } else if (scenario.id === 'i1') {
+      state.estoque = 1; state.pedidos = 0; state.pagamentos = 0;
+      state.transacao = { ativa: true, operacoes: [] };
+      state._before = { estoque: 1, pedidos: 0, pagamentos: 0 };
+      state.systemStatus = 'risk';
+      log('warn', '> TX Usuário A: leu estoque = 1');
+      log('warn', '> TX Usuário B: leu estoque = 1');
+      log('err', '> CONFLICT DETECTED — aguardando ação...');
+    } else if (scenario.id === 'd1') {
+      state.estoque = 4; state.pedidos = 0; state.pagamentos = 0;
+      state.transacao = { ativa: false, operacoes: [] };
+      state._before = { estoque: 4, pedidos: 0, pagamentos: 0 };
+      state.systemStatus = 'risk';
+      log('ok', '> COMMIT: pedido #1234 confirmado');
+      log('ok', '> Email enviado ao cliente');
+      log('err', '> CRASH: servidor desligado inesperadamente!');
+      log('warn', '> RESTART: aguardando ação de recuperação...');
+    }
+
+    updateStats();
+
+    // Build card HTML
+    const tagColor = { A: 'A', C: 'C', I: 'I', D: 'D' }[scenario.acidTag];
+    const tagLabels = { A: 'Atomicidade', C: 'Consistência', I: 'Isolamento', D: 'Durabilidade' };
+
+    $('event-area').innerHTML = `
+      <div class="event-card">
+        <div class="event-header">
+          <div class="event-icon">${scenario.icon}</div>
+          <div class="event-meta">
+            <div class="event-tag ${tagColor}">${tagLabels[scenario.acidTag]}</div>
+            <div class="event-title">${scenario.title}</div>
+          </div>
+        </div>
+        <div class="event-body">
+          <div class="event-desc">${scenario.desc}</div>
+          <div class="event-question">❓ ${scenario.question}</div>
+        </div>
+      </div>
+    `;
+
+    // Build action buttons
+    const grid = document.createElement('div');
+    grid.className = 'actions-grid';
+
+    scenario.actions.forEach(action => {
+      const btn = document.createElement('button');
+      btn.className = 'action-btn' + (action.wrong ? ' danger' : '');
+      btn.innerHTML = `<span class="btn-icon">${action.icon}</span>${action.label}`;
+      btn.onclick = () => handleAction(action.id, scenario);
+      grid.appendChild(btn);
+    });
+
+    $('actions-area').innerHTML = '';
+    $('actions-area').appendChild(grid);
+  }
+
+  /* ---------- Handle player action ---------- */
+  function handleAction(actionId, scenario) {
+    const result = scenario.evaluate(actionId, state);
+
+    // Log the result
+    if (result.log) logBatch(result.log);
+
+    // Update score
+    state.pontuacao = Math.max(0, state.pontuacao + result.points);
+    if (result.type === 'ok') state.acertos++;
+    else state.erros++;
+
+    updateStats();
+    flashStat('estoque');
+    flashStat('pedidos');
+    flashStat('pagamentos');
+
+    // Disable action buttons
+    document.querySelectorAll('.action-btn').forEach(b => {
+      b.classList.add('disabled');
+    });
+
+    // Show feedback modal — jogador clica OK para avançar
+    showFeedback(result);
+  }
+
+  /* ---------- Feedback Modal ---------- */
+  function showFeedback(result) {
+    const overlay = $('feedback-overlay');
+    const icons = { ok: '✅', warn: '⚠️', err: '❌' };
+
+    overlay.className = result.type;
+
+    $('fb-icon').textContent = icons[result.type] || '💬';
+    const titleEl = $('fb-title');
+    titleEl.className = `feedback-title ${result.type}`;
+    titleEl.textContent = result.title.replace(/^[✔️❌⚠️]+\s*/, '');
+    $('fb-body').textContent = result.msg;
+    $('fb-concept').textContent = result.concept;
+
+    overlay.classList.add('show');
+  }
+
+  function hideFeedback() {
+    $('feedback-overlay').classList.remove('show');
+  }
+
+  function confirmFeedback() {
+    hideFeedback();
+    advanceGame();
+  }
+
+  /* ---------- Advance game ---------- */
+  function advanceGame() {
+    const phase = PHASES[state.phaseIndex];
+    state.scenarioIndex++;
+
+    // Next scenario in this phase
+    if (state.scenarioIndex < phase.scenarios.length) {
+      renderScenario(phase.scenarios[state.scenarioIndex]);
+      return;
+    }
+
+    // Next phase
+    state.phaseIndex++;
+    state.scenarioIndex = 0;
+
+    if (state.phaseIndex >= PHASES.length) {
+      showEndScreen();
+      return;
+    }
+
+    showPhaseScreen(PHASES[state.phaseIndex]);
+  }
+
+  /* ---------- Phase transition ---------- */
+  function showPhaseScreen(phase) {
+    $('ps-letter').textContent = phase.id;
+    $('ps-letter').style.color = phase.color;
+    $('ps-title').textContent = phase.title;
+    $('ps-desc').textContent = phase.desc;
+
+    const ps = $('phase-screen');
+    ps.classList.add('show');
+    updatePhaseLetters();
+  }
+
+  function startCurrentScenario() {
+    const ps = $('phase-screen');
+    ps.classList.remove('show');
+
+    const phase = PHASES[state.phaseIndex];
+    log('sys', `> ===== FASE ${phase.id}: ${phase.title.toUpperCase()} =====`);
+    renderScenario(phase.scenarios[state.scenarioIndex]);
+  }
+
+  /* ---------- End Screen ---------- */
+  function showEndScreen() {
+    // Determine rank
+    let trophy, rank;
+    if (state.pontuacao >= 380) {
+      trophy = '🏆'; rank = 'Arquiteto de Sistemas';
+    } else if (state.pontuacao >= 220) {
+      trophy = '🥈'; rank = 'Dev Backend';
+    } else {
+      trophy = '🎓'; rank = 'Estagiário do Banco';
+    }
+
+    $('end-trophy').textContent = trophy;
+    $('end-rank').textContent = rank;
+    $('end-score').textContent = state.pontuacao;
+
+    $('end-summary').innerHTML = `
+      <div class="end-summary-title">Resumo da Missão</div>
+      <div class="summary-row">
+        <span class="summary-row-label">✅ Decisões corretas</span>
+        <span class="summary-row-val ok">${state.acertos}</span>
+      </div>
+      <div class="summary-row">
+        <span class="summary-row-label">❌ Decisões erradas</span>
+        <span class="summary-row-val err">${state.erros}</span>
+      </div>
+      <div class="summary-row">
+        <span class="summary-row-label">📚 Fases completas</span>
+        <span class="summary-row-val ok">${PHASES.length}/4</span>
+      </div>
+      <div class="summary-row">
+        <span class="summary-row-label">🏅 Classificação</span>
+        <span class="summary-row-val" style="color:var(--yellow)">${rank}</span>
+      </div>
+    `;
+
+    $('end-screen').classList.add('show');
+    log('sys', '> MISSÃO ACID CONCLUÍDA.');
+    log('ok', `> Pontuação final: ${state.pontuacao} pts`);
+  }
+
+  /* ---------- Restart ---------- */
+  function restart() {
+    // Reset state
+    state = {
+      estoque: 5, pedidos: 0, pagamentos: 0,
+      transacao: { ativa: false, operacoes: [] },
+      systemStatus: 'stable',
+      pontuacao: 0, acertos: 0, erros: 0,
+      phaseIndex: 0, scenarioIndex: 0,
+      _before: {}
+    };
+
+    $('end-screen').classList.remove('show');
+    $('phase-screen').classList.remove('show');
+    $('feedback-overlay').classList.remove('show');
+    $('event-area').innerHTML = '';
+    $('actions-area').innerHTML = '';
+    terminal.innerHTML = '<div class="log-line sys">> Sistema reiniciado. Missão ACID ativa.</div>';
+
+    updateStats();
+    updatePhaseLetters();
+    showPhaseScreen(PHASES[0]);
+  }
+
+  /* ---------- Init ---------- */
+  function init() {
+    updateStats();
+    updatePhaseLetters();
+    showPhaseScreen(PHASES[0]);
+  }
+
+  return { init, startCurrentScenario, restart, confirmFeedback };
+})();
+
+// Start the game!
+Game.init();
+
+/* ==============================================
+   AMBIENT AUDIO ENGINE
+   Trilha em loop com volume ambiente baixo para
+   não competir com a leitura e a concentração.
+============================================== */
+const AudioEngine = (() => {
+  const BASE_VOLUME = 0.035;
+  const START_TIME = 32;
+  let audio;
+  let running = false;
+  let muted = false;
+
+  function start() {
+    if (running) return;
+    audio = new Audio('./assets/acid-producao-em-risco.mp3');
+    audio.loop = true;
+    audio.preload = 'auto';
+    audio.volume = muted ? 0 : BASE_VOLUME;
+    audio.addEventListener('loadedmetadata', () => {
+      const safeStartTime = Math.min(START_TIME, Math.max(0, audio.duration || START_TIME));
+      audio.currentTime = safeStartTime;
+    }, { once: true });
+    running = true;
+    audio.play().catch(() => {
+      running = false;
+    });
+  }
+
+  /* --- Mute toggle --- */
+  function toggleMute() {
+    muted = !muted;
+    if (!running) {
+      updateMuteBtn();
+      return;
+    }
+    if (audio) audio.volume = muted ? 0 : BASE_VOLUME;
+    updateMuteBtn();
+  }
+
+  function updateMuteBtn() {
+    const btn = document.getElementById('mute-btn');
+    if (!btn) return;
+    btn.textContent = muted ? '🔇' : '🔊';
+    btn.title = muted ? 'Ativar som' : 'Silenciar';
+  }
+
+  updateMuteBtn();
+  return { start, toggleMute };
+})();
+
+// Inicia o áudio no primeiro gesto do usuário
+document.addEventListener('click', () => AudioEngine.start(), { once: true });
+</script>
+</body>
+</html>
